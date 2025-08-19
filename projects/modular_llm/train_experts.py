@@ -19,6 +19,7 @@ from mttl.models.lightning.loggers import get_pl_loggers
 from mttl.models.monitors import get_monitors
 from mttl.utils import generate_random_string, rank_zero_only_and_wait, remote_login
 
+os.environ["HF_HUB_TRUST_REMOTE_CODE"] = "1"
 
 def setup_profiler(args: ExpertConfig):
     """
