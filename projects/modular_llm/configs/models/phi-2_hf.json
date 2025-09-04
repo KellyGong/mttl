@@ -3,7 +3,7 @@
     "lora_dropout": 0.05,
     "weight_decay": 0.0,
     "n_splits": 1, 
-    "model_modifier": "lora",
+    "model_modifier": "reft",
     "modify_modules": ".*",
     "modify_layers": ".*dense|.*q_proj|.*v_proj|.*k_proj",
     "trainable_param_names": ".*lora_[ab].*",
@@ -23,6 +23,8 @@
     "max_output_length": 64,
     "truncation_side": "left",
     "remove_phi_eval_tasks": true,
-    "pipeline_eval_tasks": "all",
-    "tie_params": "q_proj.lora_a|k_proj.lora_a|v_proj.lora_a"
+    "pipeline_eval_tasks": false,
+    "tie_params": "q_proj.lora_a|k_proj.lora_a|v_proj.lora_a",
+    "reft_prefix": 7,
+    "reft_suffix": 7
 }

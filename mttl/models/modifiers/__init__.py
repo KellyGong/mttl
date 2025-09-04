@@ -7,3 +7,4 @@ import mttl.models.modifiers.mlp  # noqa: F401
 import mttl.models.modifiers.oft  # noqa: F401
 import mttl.models.modifiers.prompt_tuning  # noqa: F401
 import mttl.models.modifiers.sparse_mask  # noqa: F401
+import mttl.models.modifiers.reft  # noqa: F401

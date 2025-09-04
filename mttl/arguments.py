@@ -132,8 +132,8 @@ class Args(Serializable):
             else:
                 v = v
 
-            if not hasattr(cls, k) and raise_error:
-                raise ValueError(f"{k} is not in the config")
+            # if not hasattr(cls, k) and raise_error:
+            #     raise ValueError(f"{k} is not in the config")
 
             if eval and not silent:
                 overwrites_log.append(f"Overwriting {k} to {v}")
@@ -409,6 +409,9 @@ class TrainingArgs(DataArgs):
     dataset_type: str = None
 
     profile: bool = False  # if 'True' will profile the model training
+
+    reft_prefix: int = 7
+    reft_suffix: int = 7
 
     @property
     def dataset_config(self):

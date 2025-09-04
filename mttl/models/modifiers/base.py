@@ -1,9 +1,14 @@
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Dict, Iterable, Union
+from typing import Dict, Iterable, Union, Optional, Tuple, List
+from transformers.modeling_outputs import CausalLMOutputWithPast
+
+import types
+from functools import partial
 
 from torch import nn
+import torch
 
 from mttl.logging import logger
 from mttl.registrable import Registrable
@@ -205,4 +210,200 @@ def modify_with_adapter(transformer, config, adapter_klass):
     )
 
     tie_params(transformer, config, target_2_source_param)
+
+    _patch_spft_forward(transformer, config)
+    _patch_spft_generate(transformer, config)
+
     return transformer
+
+
+def _patch_spft_forward(model: nn.Module, config) -> None:
+    _unpatched_forward = model.forward
+    from .reft import ReFT
+
+    def _patched_forward(
+        self,
+        input_ids: torch.LongTensor = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.LongTensor] = None,
+        past_key_values: Optional[List[torch.FloatTensor]] = None,
+        inputs_embeds: Optional[torch.FloatTensor] = None,
+        labels: Optional[torch.LongTensor] = None,
+        use_cache: Optional[bool] = None,
+        output_attentions: Optional[bool] = None,
+        output_hidden_states: Optional[bool] = None,
+        return_dict: Optional[bool] = None,
+        cache_position: Optional[torch.LongTensor] = None,
+        num_logits_to_keep: int = 0,
+        **loss_kwargs,
+    ) -> Union[Tuple, CausalLMOutputWithPast]:
+        masks = None
+        # if type(input_ids) is dict and attention_mask is None:
+        #     assert "input_ids" in input_ids and "attention_mask" in input_ids, "input_ids and attention_mask must be provided in a dictionary."
+        #     attention_mask = input_ids["attention_mask"]
+        #     input_ids = input_ids["input_ids"]
+
+        if labels is not None:
+            masks = torch.zeros_like(input_ids, dtype=torch.bool)
+                
+            is_ctx = (labels == -100)  # shape (B, S)
+            
+            # cumprod can be replaced with cumsum if needed
+            # left_lengths = is_ctx.cumsum(dim=1)
+            left_lengths = is_ctx.cumprod(dim=1).sum(dim=1)
+            min_left = left_lengths.min().item()
+            bos_indices = torch.zeros(input_ids.shape[0], dtype=torch.long, device=input_ids.device)
+            # bos_indices = (input_ids == config.BOS_ID).nonzero(as_tuple=True)[1]
+            
+            punc_ids = None
+            # if config.reft_punc:
+            #     punc_ids = get_punc_index(tokenizer, input_ids, left_lengths)
+            #* Right Bounds
+            right_lengths = is_ctx.flip(dims=[1]).cumprod(dim=1).sum(dim=1).min().item()
+            min_right = labels.shape[-1] - right_lengths if right_lengths > 0 else labels.shape[-1]
+            # min_right = labels.shape[-1]
+        
+            # Tokens Orders: [...., min_left, output tokens, min_right, ...]
+            masks[..., min_left :min_right] = True
+            
+            reft_index = compose_reft_index(bos_indices, left_lengths - 1, config.reft_prefix, config.reft_suffix, punc_ids)
+            masks = (masks, min_left, reft_index) #* For easy slicing.
+
+        else:
+            bos_indices = torch.zeros(input_ids.shape[0], dtype=torch.long, device=input_ids.device)
+
+            is_ctx = (labels != config.BOS_ID)
+            end_indices = is_ctx.cumprod(dim=1).sum(dim=1)
+            # end_indices = torch.tensor([input_ids.shape[1] - 1 for _ in range(input_ids.shape[0])]).to(bos_indices.device)
+
+            # punc_ids = None
+            # if config.reft_punc:
+            #     punc_ids = get_punc_index(tokenizer, input_ids, end_indices)
+            
+            reft_index = compose_reft_index(bos_indices, end_indices, config.reft_prefix, config.reft_suffix, punc_ids)
+
+            masks = (None, None, reft_index)
+
+        for module in self.model.modules():
+            if isinstance(module, ReFT):
+                module.forward = partial(module.forward, masks=masks)
+
+        return _unpatched_forward(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds,
+            labels=labels,
+            use_cache=use_cache,
+            output_attentions=output_attentions,
+            output_hidden_states=output_hidden_states,
+            return_dict=return_dict,
+            cache_position=cache_position,
+            num_logits_to_keep=num_logits_to_keep,
+            **loss_kwargs,
+        )
+
+    model.forward = types.MethodType(_patched_forward, model)
+
+
+def _patch_spft_generate(model: nn.Module, config) -> None:
+    _unpatched_generate = model.generate
+    from .reft import ReFT
+
+    def _patched_generate(
+        self,
+        *args, **kwargs
+    ):  
+        # masks = None
+        
+        bos_indices = (args[0] == config.BOS_ID).nonzero(as_tuple=True)[1]
+
+        end_indices = torch.tensor([args[0].shape[1] - 1 for _ in range(args[0].shape[0])]).to(bos_indices.device)
+       
+        punc_ids = None
+        # if config.reft_punc:
+        #     punc_ids = get_punc_index(tokenizer, args[0], end_indices)
+            
+        reft_index = compose_reft_index(bos_indices, end_indices, config.reft_prefix, config.reft_suffix, punc_ids)
+
+        masks = (None, None, reft_index)
+
+        for module in self.model.modules():
+            if isinstance(module, ReFT):
+                module.forward = partial(module.forward, masks=masks)
+
+        return _unpatched_generate(
+            *args, **kwargs
+        )
+
+    model.generate = types.MethodType(_patched_generate, model)
+
+
+def compose_reft_index(bos: torch.Tensor, eos:torch.Tensor, prefix_num: int, suffix_num: int, punc_ids: Optional[list[list]] = None) -> torch.Tensor:
+    """Compose the reft index from the beginning and end indices."""
+    
+    device = bos.device
+
+    if punc_ids is None:
+        reft_index = torch.cat([indice_gen(bos, prefix_num, True),
+                                indice_gen(eos, suffix_num, False)], dim=-1)
+    
+    # Minimum suffix and prefix number is 2, the maximum depend on the punc ids
+
+    else:
+        reft_index = []
+        all_num = prefix_num + suffix_num
+        bos, eos = bos.tolist(), eos.tolist()
+        for i in range(len(bos)):
+            bos_i, eos_i, punc_id = bos[i], eos[i], punc_ids[i]
+            reft_index_i = []
+            if len(punc_id) > all_num - 4:
+                random_punc = random.sample(punc_id, all_num - 4)
+            else:
+                random_punc = punc_id
+
+            bos_index, eos_index = [], []
+            while True:
+                if bos_i not in random_punc:
+                    bos_index.append(bos_i)
+                bos_i += 1
+                if len(bos_index) == (all_num - len(random_punc) + 1) // 2:
+                    break
+            
+            while True:
+                if eos_i not in random_punc:
+                    eos_index.append(eos_i)
+                eos_i -= 1
+                if len(eos_index) == all_num - len(random_punc) - len(bos_index):
+                    break
+
+            reft_index_i = bos_index + random_punc + eos_index
+            reft_index.append(reft_index_i)
+
+    return torch.tensor(reft_index).to(device)
+
+
+def indice_gen(begin_s: torch.Tensor, prefix: int, direction: bool = True) -> torch.Tensor:
+    # begin_s include the first bos token position in each sequence
+    offset = torch.arange(prefix, device=begin_s.device)
+
+    if not direction:
+        offset = offset - prefix
+    
+    return begin_s.unsqueeze(1) + offset
+
+def reft_forward(x: torch.Tensor, index: torch.Tensor, lora_a: nn.Parameter, lora_b: nn.Parameter) -> torch.Tensor:
+    """
+    Reft forward pass.
+    """
+
+    index_s_indice = index.unsqueeze(-1).expand(-1, -1, x.shape[-1])
+
+    index_input = torch.gather(x, 1, index_s_indice)
+
+    reft_out = torch.matmul(torch.matmul(index_input, lora_a), lora_b)
+
+    x = torch.scatter_add(x, 1, index_s_indice, reft_out)
+
+    return x
