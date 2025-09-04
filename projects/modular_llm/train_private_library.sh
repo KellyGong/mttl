@@ -26,7 +26,7 @@ for task_name in  "quoref_Find_Answer"  "quarel_heres_a_story"  "app_reviews_gen
     CUDA_VISIBLE_DEVICES=0 python train_experts.py \
         -c configs/models/phi-2_hf.json \
         -k remove_phi_eval_tasks=False \
-        output_dir=output/${task_name}/ \
+        output_dir=output_reft/${task_name}/ \
         finetune_task_name=${task_name} \
         expert_name=${task_name} \
         dataset=local://modular_artifacts/flan-flat \
