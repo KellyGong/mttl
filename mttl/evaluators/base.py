@@ -389,6 +389,8 @@ class EvaluatorRunner:
 
         scores = {}
         for name in sorted(self.evaluators.keys()):
+            print("=" * 80)
+            print("Evaluating", name)
             logger.info("Evaluating %s", name)
 
             if self.output_path:

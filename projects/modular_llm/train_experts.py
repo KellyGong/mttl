@@ -1,5 +1,7 @@
 import os
-from typing import Type
+from typing import Type, Dict, Optional, Tuple
+
+import traceback
 
 import torch
 from pytorch_lightning import Trainer, seed_everything
@@ -70,6 +72,8 @@ def train_experts(args: Args, model_class: Type[ExpertModule]):
 
     loggers = get_pl_loggers(args)
 
+    print(f"training on task: {args.finetune_task_name}")
+
     dm = get_datamodule(args)
     args.n_tasks = len(dm._task_names)
     args.task_names = dm._task_names
@@ -139,7 +143,7 @@ def train_experts(args: Args, model_class: Type[ExpertModule]):
             val_check_interval = args.total_steps
 
     trainer = Trainer(
-        devices=-1,
+        devices=1,
         profiler=profiler,
         accelerator="gpu",
         logger=loggers,
@@ -163,6 +167,7 @@ def train_experts(args: Args, model_class: Type[ExpertModule]):
     if args.eval_before_training:
         # validating before training fails with deepspeed
         trainer.validate(module, dm)
+
 
     if args.do_train:
         trainer.fit(module, dm)

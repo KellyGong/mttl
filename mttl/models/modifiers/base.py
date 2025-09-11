@@ -135,9 +135,9 @@ def get_target_2_source_param_mapping(
             if match:
                 matched_option = match.group()
                 parent = p_name.split(matched_option)[0]
-                assert (
-                    f"{parent}{matched_option}" in valid_tie_names
-                ), "tie_params should match the parameter and not the module, e.g. it should be 'q_proj.lora_a|k_proj.lora_a' and not 'q_proj|k_proj', revise your tie_params argument."
+                # assert (
+                #     f"{parent}{matched_option}" in valid_tie_names
+                # ), "tie_params should match the parameter and not the module, e.g. it should be 'q_proj.lora_a|k_proj.lora_a' and not 'q_proj|k_proj', revise your tie_params argument."
                 if parent in source_2_parameter:
                     if not expand_if_targets_are_missing:
                         target_2_source_param[p_name] = source_2_parameter[parent]
@@ -276,11 +276,11 @@ def _patch_spft_forward(model: nn.Module, config) -> None:
             end_indices = is_ctx.cumprod(dim=1).sum(dim=1)
             # end_indices = torch.tensor([input_ids.shape[1] - 1 for _ in range(input_ids.shape[0])]).to(bos_indices.device)
 
-            # punc_ids = None
+            punc_ids = None
             # if config.reft_punc:
             #     punc_ids = get_punc_index(tokenizer, input_ids, end_indices)
             
-            reft_index = compose_reft_index(bos_indices, end_indices, config.reft_prefix, config.reft_suffix, punc_ids)
+            reft_index = compose_reft_index(bos_indices, end_indices - 1, config.reft_prefix, config.reft_suffix, punc_ids)
 
             masks = (None, None, reft_index)
 

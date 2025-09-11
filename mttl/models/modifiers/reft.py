@@ -79,9 +79,13 @@ class ReFT(Modifier):
     def forward(self, input, **kwargs):
         output = self.layer(input)
 
+        # try:
         if input.shape[1] > 1:
             _, _, mask = kwargs['masks']
-            output = reft_forward(input, mask, self.lora_a, self.lora_b)
+            output = reft_forward(output, mask, self.lora_a, self.lora_b)
+        
+        # except:
+        #     pass
 
         # input_lora = output.to(self.lora_a.dtype)
         # adapter_out = (

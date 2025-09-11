@@ -77,8 +77,8 @@ class DatasetConfig:
     dataset: str = None
     data_dir: str = None
     model: str = None
-    train_batch_size: int = 4
-    predict_batch_size: int = 4
+    train_batch_size: int = 8
+    predict_batch_size: int = 8
     max_input_length: int = 1024
     max_output_length: int = 128
     validation_portion: float = None

@@ -1,0 +1,1 @@
+CUDA_VISIBLE_DEVICES=1 python projects/modular_llm/eval_library.py -k output_dir=projects/modular_llm/an_expert_eval/ library_id=local://projects/modular_llm/modular_artifacts/library pipeline_eval_tasks='all' merge_or_route='arrow'

@@ -999,10 +999,10 @@ class ArrowTransform(LibraryTransform):
         """Faster SVD computation for low rank matrices"""
 
         # Compute SVD of A
-        U_A, Sigma_A, V_A = torch.svd(A)
+        U_A, Sigma_A, V_A = torch.svd(A.to('cuda'))
 
         # Compute SVD of B.T (transpose of B)
-        U_B, Sigma_B, V_B = torch.svd(B.T)
+        U_B, Sigma_B, V_B = torch.svd(B.T.to('cuda'))
 
         # Compute product matrix C = Sigma_A * (V_A.T @ V_B) * Sigma_B
         # Since V_A and V_B are orthogonal, their product is also an orthogonal matrix
@@ -1018,6 +1018,8 @@ class ArrowTransform(LibraryTransform):
         diff_AB = (U_W.T @ U_A).abs().diag()
         if diff_AB[0] < 0.9:
             logger.debug("The first singular vector of U_A and U_AB are not aligned")
+        
+        U_W, Sigma_C, V_W_T = U_W.cpu(), Sigma_C.cpu(), V_W_T.cpu()
 
         return U_W, Sigma_C, V_W_T
 
@@ -1067,7 +1069,7 @@ class ArrowTransform(LibraryTransform):
 
         vectors = {}
         eigvals = {}
-        for expert_name, expert in library.items():
+        for expert_name, expert in tqdm(library.items(), total=len(library), desc="Processing experts to Arrow"):
             if expert_name in protos and not recompute:
                 logger.info(
                     "Found precomputed Arrow prototypes for expert {}".format(

@@ -10,10 +10,13 @@ wandb
 cache/
 output/
 **/output
+**/output_reft
 data/
 **/data
 .vscode/
 **/modular_artifacts/
+
+projects/modular_llm/an_expert_eval/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

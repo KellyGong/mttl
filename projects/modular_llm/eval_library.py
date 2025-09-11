@@ -357,7 +357,7 @@ def run_eval(args: EvaluationConfig):
                 output_path=os.path.join(args.output_dir, "DOWNSTREAM"),
                 add_eos_to_targets=args.add_eos_to_downstream_targets,
             )
-            scores = runner.run(model)
+            scores = runner.run(model, verbose=True)
 
     if len(metric_logger) > 0:
         task_table = metric_logger.pretty_table(match_on="task|.*uniform.*")
