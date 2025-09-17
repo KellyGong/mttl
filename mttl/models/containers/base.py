@@ -184,7 +184,8 @@ class ExpertContainer(nn.Module, Container):
         pass
 
     def forward(self, *args, **kwargs):
-        if not len(self) or not self._enabled:
+        if not len(self) or not self._enabled or (self.reft and args[0].shape[1] == 1):
+            # add len == 1 for the ReFT generation
             return self.layer(*args, **kwargs)
         return self.container_forward(*args, **kwargs)
 

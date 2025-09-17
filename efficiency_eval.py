@@ -3,6 +3,21 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 import time
 import os
 import gc
+from mttl.arguments import EvaluationConfig, ExpertConfig
+from mttl.datamodule.base import get_datamodule
+from mttl.evaluators.base import EvaluatorRunner, setup_evaluators
+from mttl.evaluators.rouge_evaluator import RougeEvaluator
+from mttl.logging import TableLogger, logger, setup_logging
+from mttl.models.containers.selectors.base import Selector, SelectorConfig
+from mttl.models.expert_model import (
+    ExpertModel,
+    ExpertModelConfig,
+    MultiExpertModel,
+    MultiExpertModelConfig,
+)
+from mttl.models.library.expert_library import ExpertLibrary
+from projects.modular_llm.eval_library import fetch_prototypes
+
 
 # 环境变量设置：禁用CUDA 10.x/11.x 的缓存，以获得更精确的显存测量
 os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:False'
@@ -15,7 +30,7 @@ def get_gpu_memory_usage(device):
         return torch.cuda.memory_allocated(device) / (1024 ** 3)
     return 0
 
-def test_inference_performance(model_name: str, batch_size: int, input_length: int):
+def test_inference_performance(model_name: str, batch_size: int, input_length: int, model=None, start_memory=None):
     """
     测试指定模型在不同batch size和输入长度下的推理性能。
     """
@@ -37,13 +52,13 @@ def test_inference_performance(model_name: str, batch_size: int, input_length: i
         # 加载模型
         print("正在加载模型...")
         # 记录加载模型前的显存
-        start_memory = get_gpu_memory_usage(device)
-        model = AutoModelForCausalLM.from_pretrained(
-            model_name,
-            torch_dtype=torch.bfloat16, # 使用bfloat16以节省显存并加速
-            device_map="auto" # 自动将模型分发到可用的设备上
-        )
-        model.eval()
+        if not model:
+            model = AutoModelForCausalLM.from_pretrained(
+                model_name,
+                torch_dtype=torch.bfloat16, # 使用bfloat16以节省显存并加速
+                device_map="auto" # 自动将模型分发到可用的设备上
+            )
+            model.eval()
         
         # 记录加载模型后的显存
         model_memory = get_gpu_memory_usage(device) - start_memory
@@ -79,7 +94,7 @@ def test_inference_performance(model_name: str, batch_size: int, input_length: i
         
         # 记录后续token生成时间
         subsequent_tokens_times = []
-        num_tokens_to_generate = 1024 # 测试后续10个token的平均时间
+        num_tokens_to_generate = 1024 # 测试后续1024个token的平均时间
         
         # 准备输入，使用上一步的输出作为新的输入
         new_inputs = {'input_ids': outputs, 'attention_mask': inputs['attention_mask']}
@@ -103,11 +118,63 @@ def test_inference_performance(model_name: str, batch_size: int, input_length: i
     except Exception as e:
         print(f"发生错误: {e}")
 
+
+def load_MultiExpertModel(args):
+    library = ExpertLibrary.get_expert_library(
+        repo_id=args.library_id,
+        token=args.remote_token,
+        exclude_selection=None,
+        destination_id=args.destination_library_id,
+        selection=args.expert_selection,
+    )
+    an_expert = library[next(iter(library.keys()))]
+    base_model = an_expert.expert_info.expert_model
+    if base_model is None:
+        base_model = an_expert.expert_info.model
+    train_cfg = ExpertConfig.from_dict(an_expert.training_config)
+    loading_kwargs = {
+        "device_map": args.device_map,
+        "precision": args.precision,
+    }
+
+    from mttl.models.containers.selectors import (
+            ArrowSelectorConfig,
+            AverageActivationSelectorConfig,
+            PhatgooseSelectorConfig,
+        )
+
+    if args.merge_or_route == "phatgoose":
+        selector_config = PhatgooseSelectorConfig.from_training_config(args)
+    elif args.merge_or_route == "arrow":
+        selector_config = ArrowSelectorConfig.from_training_config(args)
+    elif args.merge_or_route == "avg_act":
+        selector_config = AverageActivationSelectorConfig.from_training_config(args)
+    
+    if not selector_config.selector_data_id:
+            selector_config.selector_data_id = fetch_prototypes(args, library)
+
+    model = MultiExpertModel.from_pretrained_library(
+        library,
+        selector_config=selector_config,
+        **loading_kwargs,
+    )
+
+    return model
+
 if __name__ == "__main__":
-    # 配置参数
-    MODEL_NAME = "mistralai/Mistral-7B-v0.1"  # 替换成你想要测试的模型
+    # MODEL_NAME = "mistralai/Mistral-7B-v0.1"  
+    MODEL_NAME = "microsoft/phi-2"
     BATCH_SIZE = 8
     INPUT_LENGTH = 2048
 
-    # 运行测试
-    test_inference_performance(MODEL_NAME, BATCH_SIZE, INPUT_LENGTH)
+    args = EvaluationConfig.parse()
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    start_memory = get_gpu_memory_usage(device)
+
+    model = load_MultiExpertModel(args)
+
+    # model = None
+
+    test_inference_performance(MODEL_NAME, BATCH_SIZE, INPUT_LENGTH, model, start_memory)

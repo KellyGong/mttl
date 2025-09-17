@@ -189,7 +189,7 @@ class PerTokenSelector(Selector, LoadableLibraryMixin):
 
         # logit computation
         router_logits = F.linear(input, prototypes)
-        if self.config.proto_init == "arrow":
+        if self.config.proto_init == "arrow" or self.config.proto_init == "ramod":
             router_logits = router_logits.abs()
 
         # log angle between input and prototypes

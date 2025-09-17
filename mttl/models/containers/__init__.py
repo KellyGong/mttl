@@ -44,6 +44,7 @@ def get_default_container_class(modifier_name: str) -> Type["ExpertContainer"]:
 
     defaults = {
         "lora": LoRAExpertContainer,
+        "reft": LoRAExpertContainer,
         "skilled_lora": SkilledLoRAExpertContainer,
         "peer": PEERMLPContainer,
     }

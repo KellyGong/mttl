@@ -122,6 +122,19 @@ def fetch_prototypes(args: EvaluationConfig, library: ExpertLibrary) -> str:
             tie_op=args.tie_op,
             recompute_prototypes=args.recompute_prototypes,
         )
+
+    elif args.merge_or_route == "ramod":
+        from mttl.models.containers.selectors.ramod_selector import compute_ramod_embeddings
+
+        return compute_ramod_embeddings(
+            library,
+            selector_data_id=args.selector_data_id,
+            ab_only=args.ab_only,
+            tie_params=args.tie_params,
+            tie_op=args.tie_op,
+            recompute_prototypes=args.recompute_prototypes,
+        )
+
     elif args.merge_or_route == "hidden":
         from mttl.models.containers.selectors.average_activation_selector import (
             compute_hidden_states,
@@ -243,12 +256,13 @@ def run_eval(args: EvaluationConfig):
             **loading_kwargs,
         )
 
-    elif args.merge_or_route in ["phatgoose", "arrow", "avg_act"]:
+    elif args.merge_or_route in ["phatgoose", "arrow", "avg_act", "ramod"]:
         """Routing Approaches"""
         from mttl.models.containers.selectors import (
             ArrowSelectorConfig,
             AverageActivationSelectorConfig,
             PhatgooseSelectorConfig,
+            RaModSelectorConfig
         )
 
         # compute prototypes if not provided
@@ -258,6 +272,8 @@ def run_eval(args: EvaluationConfig):
             selector_config = ArrowSelectorConfig.from_training_config(args)
         elif args.merge_or_route == "avg_act":
             selector_config = AverageActivationSelectorConfig.from_training_config(args)
+        elif args.merge_or_route == "ramod":
+            selector_config = RaModSelectorConfig.from_training_config(args)
 
         # if a specific prototype hash is *not* specified in the config, compute it and store them in the library
         # otherwise, the selector data id will be used to load the prototypes automatically

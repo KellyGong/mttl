@@ -20,11 +20,12 @@ from mttl.models.modifiers.lora import (
     SkilledLoRA,
     SkilledLoRAConfig,
 )
+from mttl.models.modifiers.reft import ReFTConfig, ReFT, ReFTView, SkilledReFTView, SkilledReFTConfig
 from mttl.models.modifiers.modify_model import get_modifier_name
 
 
 class LoRAExpertContainer(ExpertContainer, MergeableContainer):
-    __supports_configs__ = [LoRAConfig]
+    __supports_configs__ = [LoRAConfig, ReFTConfig]
 
     def __init__(
         self,
@@ -43,6 +44,8 @@ class LoRAExpertContainer(ExpertContainer, MergeableContainer):
 
         self.merged_expert_names = []
         self.config = config
+
+        self.reft = True if isinstance(self.config, ReFTConfig) else False
 
         # store lora A, B as name->tensor dictionaries
         self.lora_a = nn.ParameterDict({})
@@ -71,7 +74,7 @@ class LoRAExpertContainer(ExpertContainer, MergeableContainer):
         self._check_config(expert.expert_config)
 
         # We may want to add a SkilledLoRA directly, if we are loading an MHR model for example
-        LoRA_cls = {"lora": LoRA, "skilled_lora": SkilledLoRA}[
+        LoRA_cls = {"lora": LoRA, "skilled_lora": SkilledLoRA, "reft": ReFT}[
             get_modifier_name(expert.expert_config)
         ]
 
@@ -122,14 +125,18 @@ class LoRAExpertContainer(ExpertContainer, MergeableContainer):
     def route(self, input, selection, **kwargs):
         """Depending on the selection output, we and merge differently."""
         from mttl.models.modifiers.lora import SkilledLoRA, SkilledLoRAView
+        from mttl.models.modifiers.reft import SkilledReFT, SkilledReFTView
+
+        SkilledAdaption = SkilledReFT if self.reft else SkilledLoRA
+        SkilledAdaptionView = SkilledReFTView if self.reft else SkilledLoRAView
 
         if isinstance(selection, ExpertsAndWeightsSelectorOutput):
             # In this case, we have a list of experts and their weights
             # and these are shared across all the batch examples
-            skilled_lora = SkilledLoRAView.from_loras(
+            skilled_lora = SkilledAdaptionView.from_loras(
                 [self.get(module) for module in selection.experts]
             )
-            return SkilledLoRA.parallel_linear_weighted_forward(
+            return SkilledAdaption.parallel_linear_weighted_forward(
                 input,
                 [skilled_lora],
                 selection.weights,
@@ -169,7 +176,7 @@ class LoRAExpertContainer(ExpertContainer, MergeableContainer):
                 # form a skilled lora for each unique index, we could potentially skip this stack step
                 # to save some memory space, but let's leave it for now
                 skilled_loras = [
-                    SkilledLoRAView.from_loras(
+                    SkilledAdaptionView.from_loras(
                         [self.get(int(expert_index)) for expert_index in unique_indices]
                     )
                 ]
@@ -192,7 +199,7 @@ class LoRAExpertContainer(ExpertContainer, MergeableContainer):
                     inverse_indices,
                     selection.weights,
                 )
-                module_output = SkilledLoRA.parallel_linear_weighted_forward(
+                module_output = SkilledAdaption.parallel_linear_weighted_forward(
                     input,
                     skilled_loras,
                     inverse_weights,
@@ -205,7 +212,7 @@ class LoRAExpertContainer(ExpertContainer, MergeableContainer):
 
                 # store skilled lora view for reuse locally
                 skilled_loras = [
-                    SkilledLoRAView.from_loras(
+                    SkilledAdaptionView.from_loras(
                         [
                             self.get(int(expert_index))
                             for expert_index in range(len(self))
@@ -213,7 +220,7 @@ class LoRAExpertContainer(ExpertContainer, MergeableContainer):
                     )
                 ]
 
-                module_output = SkilledLoRA.parallel_linear_weighted_forward(
+                module_output = SkilledAdaption.parallel_linear_weighted_forward(
                     input,
                     skilled_loras,
                     selection.weights,
@@ -226,9 +233,12 @@ class LoRAExpertContainer(ExpertContainer, MergeableContainer):
         selection = self.selector(input, container=self, **kwargs)
         return self.route(input, selection, **kwargs)
 
-    def __getitem__(self, name) -> LoRA:
+    def __getitem__(self, name):
         """Returns a LoRA module."""
-        return LoRAView(self.config, self.layer, self.lora_a[name], self.lora_b[name])
+        if not self.reft:
+            return LoRAView(self.config, self.layer, self.lora_a[name], self.lora_b[name])
+        else:
+            return ReFTView(self.config, self.layer, self.lora_a[name], self.lora_b[name])
 
 
 class SkilledLoRAExpertContainer(LoRAExpertContainer):
@@ -239,7 +249,7 @@ class SkilledLoRAExpertContainer(LoRAExpertContainer):
     of experts, but it can be slow for a large number of experts.
     """
 
-    __supports_configs__ = [SkilledLoRAConfig]
+    __supports_configs__ = [SkilledLoRAConfig, SkilledReFTConfig]
 
     def __init__(
         self,

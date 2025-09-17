@@ -512,6 +512,7 @@ class SkilledLoRAView(SkilledLoRA):
             n_skills=len(loras),
             n_splits=1,
         )
+
         skilled_lora = cls(
             config,
             loras[0].layer,

@@ -211,15 +211,18 @@ def modify_with_adapter(transformer, config, adapter_klass):
 
     tie_params(transformer, config, target_2_source_param)
 
-    _patch_spft_forward(transformer, config)
-    _patch_spft_generate(transformer, config)
+
+    if config.modifier_name == "reft":
+        _patch_spft_forward(transformer, config)
+        _patch_spft_generate(transformer, config)
 
     return transformer
 
 
 def _patch_spft_forward(model: nn.Module, config) -> None:
     _unpatched_forward = model.forward
-    from .reft import ReFT
+    from .reft import ReFT, SkilledReFT
+    from ..containers.lora_containers import LoRAExpertContainer
 
     def _patched_forward(
         self,
@@ -267,6 +270,9 @@ def _patch_spft_forward(model: nn.Module, config) -> None:
             masks[..., min_left :min_right] = True
             
             reft_index = compose_reft_index(bos_indices, left_lengths - 1, config.reft_prefix, config.reft_suffix, punc_ids)
+            
+            reft_index[reft_index < 0] = 0
+            
             masks = (masks, min_left, reft_index) #* For easy slicing.
 
         else:
@@ -281,11 +287,11 @@ def _patch_spft_forward(model: nn.Module, config) -> None:
             #     punc_ids = get_punc_index(tokenizer, input_ids, end_indices)
             
             reft_index = compose_reft_index(bos_indices, end_indices - 1, config.reft_prefix, config.reft_suffix, punc_ids)
-
+            reft_index[reft_index < 0] = 0
             masks = (None, None, reft_index)
 
         for module in self.model.modules():
-            if isinstance(module, ReFT):
+            if isinstance(module, ReFT) or isinstance(module, LoRAExpertContainer):
                 module.forward = partial(module.forward, masks=masks)
 
         return _unpatched_forward(
@@ -309,38 +315,38 @@ def _patch_spft_forward(model: nn.Module, config) -> None:
 
 def _patch_spft_generate(model: nn.Module, config) -> None:
     _unpatched_generate = model.generate
-    from .reft import ReFT
+    from .reft import ReFT, SkilledReFT
+    from ..containers.lora_containers import LoRAExpertContainer
 
     def _patched_generate(
         self,
-        *args, **kwargs
+        input_ids: None,
+        **kwargs
     ):  
         # masks = None
+
+        bos_indices = torch.zeros(input_ids.shape[0], dtype=torch.long, device=input_ids.device)
         
-        bos_indices = (args[0] == config.BOS_ID).nonzero(as_tuple=True)[1]
-
-        end_indices = torch.tensor([args[0].shape[1] - 1 for _ in range(args[0].shape[0])]).to(bos_indices.device)
-       
-        punc_ids = None
-        # if config.reft_punc:
-        #     punc_ids = get_punc_index(tokenizer, args[0], end_indices)
+        is_ctx = (input_ids != kwargs['pad_token_id'])
+        end_indices = is_ctx.cumprod(dim=1).sum(dim=1)
             
-        reft_index = compose_reft_index(bos_indices, end_indices, config.reft_prefix, config.reft_suffix, punc_ids)
-
+        reft_index = compose_reft_index(bos_indices, end_indices - 1)
+        reft_index[reft_index < 0] = 0
+        reft_index[reft_index > input_ids.shape[1] - 1] = input_ids.shape[1] - 1
         masks = (None, None, reft_index)
 
         for module in self.model.modules():
-            if isinstance(module, ReFT):
+            if isinstance(module, ReFT) or isinstance(module, LoRAExpertContainer):
                 module.forward = partial(module.forward, masks=masks)
 
         return _unpatched_generate(
-            *args, **kwargs
+            input_ids=input_ids, **kwargs
         )
 
     model.generate = types.MethodType(_patched_generate, model)
 
 
-def compose_reft_index(bos: torch.Tensor, eos:torch.Tensor, prefix_num: int, suffix_num: int, punc_ids: Optional[list[list]] = None) -> torch.Tensor:
+def compose_reft_index(bos: torch.Tensor, eos:torch.Tensor, prefix_num: int = 7, suffix_num: int = 7, punc_ids: Optional[list[list]] = None) -> torch.Tensor:
     """Compose the reft index from the beginning and end indices."""
     
     device = bos.device

@@ -3,6 +3,10 @@ from mttl.models.containers.selectors.arrow_selector import (
     ArrowSelector,
     ArrowSelectorConfig,
 )
+from mttl.models.containers.selectors.ramod_selector import (
+    RamodSelector,
+    RaModSelectorConfig
+)
 from mttl.models.containers.selectors.average_activation_selector import (
     AverageActivationSelector,
     AverageActivationSelectorConfig,

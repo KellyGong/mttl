@@ -589,6 +589,12 @@ class MultiExpertModel(BaseExpertModel, MultiExpertMixin):
         )
         model = cls(config, **loading_kwargs)
         model.add_experts_from_library(library)
+
+        if an_expert.expert_config.modifier_name == "reft":
+            from mttl.models.modifiers.base import _patch_spft_forward, _patch_spft_generate
+
+            _patch_spft_forward(model, config)
+            _patch_spft_generate(model, config)
         return model
 
     def _clear_library_id_from_selector_config(self) -> SelectorConfig:

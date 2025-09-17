@@ -1245,6 +1245,274 @@ class ArrowTransform(LibraryTransform):
 
 
 @dataclass
+class RaModTransformConfig(LibraryTransformConfig):
+    ab_only: bool = True
+    scale: bool = False  # If True, scale by eigenvalue
+    tie_params: str = (
+        "default"  # If default, ties the same params as during training. If a regex, processed the same way as during training
+    )
+    tie_op: str = "concat"  # or "sum"
+    scale: bool = True
+
+
+@LibraryTransform.register("ramod", RaModTransformConfig)
+class RaModTransform(LibraryTransform):
+
+    def __init__(self, config: RaModTransformConfig = None):
+        super().__init__(config or RaModTransformConfig())
+
+    def _maybe_scale(self, vectors, eigvals):
+        """
+        Post Processing of the retrieved outputs,
+        scales the output by the eigenvalue if needed.
+        """
+        output = {}
+        for expert_name, expert_data in vectors.items():
+            output[expert_name] = {}
+            for layer_name, vector in expert_data.items():
+                if self.config.scale:
+                    vector = vector * eigvals[expert_name][layer_name]
+                output[expert_name][layer_name] = torch.from_numpy(vector)
+        return output
+
+    def _low_rank_svd(self, A, B):
+        """Faster SVD computation for low rank matrices"""
+
+        # A: m × r, B: r × n
+        Q, R = torch.linalg.qr(A.to('cuda'), mode='reduced')  # QR decomposition
+
+        C = R @ B.to('cuda')  # r × n
+
+        U_C, S, Vh = torch.linalg.svd(C, full_matrices=False)
+
+        U = Q @ U_C
+
+        return U.cpu(), S.cpu(), Vh.cpu()
+
+    def _get_unique_parent_names(self, alist):
+        """
+        if adict.keys() = ['model.layer1.lora_a', 'model.layer.lora_b', 'model.layer2.lora_a']
+        output will be {'model.layer1', 'model.layer2'}
+        """
+        dict_keys = sorted(list(set(".".join(k.split(".")[:-1]) for k in alist)))
+        return dict_keys
+
+    @classmethod
+    @torch.no_grad()
+    def fetch(cls, library: Union[str, ExpertLibrary], config_hash: str):
+        """Fetch arrow prototypes from the library, raises ValueError if they are not computed.
+
+        Args:
+            library (Union[str, ExpertLibrary]): ExpertLibrary object or its name
+            scale (bool): If True, scale the output by the eigenvalue
+        """
+        if not isinstance(library, ExpertLibrary):
+            library = ExpertLibrary.get_expert_library(library)
+
+        config_hash = config_hash or RaModTransformConfig().save_name
+
+        # try to fetch auxiliary data
+        protos = library.get_auxiliary_data(data_type=config_hash + "_protos")
+        return protos
+
+    @torch.no_grad()
+    def transform(
+        self,
+        library,
+        persist=True,
+        recompute=False,
+    ) -> Expert:
+        logger.info("RaMod save name : {}".format(self.config.save_name))
+
+        if isinstance(library, str):
+            library = ExpertLibrary.get_expert_library(library)
+
+        base_model = None
+
+        # Try to fetch the precomputed RaMod prototypes
+        protos = self.fetch(library, self.config.save_name)
+        already_computed = []
+
+        U_vectors, V_vectors = {}, {}
+        eigvals = {}
+        for expert_name, expert in tqdm(library.items(), total=len(library), desc="Processing experts to Ramod"):
+            if expert_name in protos and not recompute:
+                logger.info(
+                    "Found precomputed Arrow prototypes for expert {}".format(
+                        expert_name
+                    )
+                )
+                already_computed.append(expert_name)
+                continue
+
+            logger.info(f"Computing SVD for expert {expert_name}")
+            U_vectors[expert_name] = {}
+            V_vectors[expert_name] = {}
+            eigvals[expert_name] = {}
+
+            if base_model is None and not self.config.ab_only:
+                training_config = expert.training_config
+                training_config.model_modifier = None
+                from mttl.models.lightning.expert_module import MultiExpertModule
+
+                base_model = MultiExpertModule(**vars(training_config))
+
+            # get parameters tied during training
+            param_map = get_target_2_source_param_mapping(
+                expert.expert_weights.items(),
+                expert.expert_info.expert_config.tie_params,
+            )
+            if self.config.tie_params != "default":
+                # get parameters we wish to tie for Arrow
+                _tied_params = get_target_2_source_param_mapping(
+                    expert.expert_weights.items(), self.config.tie_params
+                )
+                # Make sure that params tied during training are also tied for Arrow
+                if any(key not in _tied_params for key in param_map):
+                    logger.warning(
+                        "Some parameters that are tied during training are not tied during Arrow computation."
+                    )
+                param_map = _tied_params
+
+            tied_params = list(param_map.keys()) + list(param_map.values())
+            assert all(
+                "lora_b" not in param_name for param_name in tied_params
+            ), "Support for tied B not available"
+            assert all(
+                "lora_a" in param_name for param_name in tied_params
+            ), "Only support tied As for now"
+
+            # Now that we know only A's are tied, we can proceed using only the parent names
+            # e.g. 'model.layers.30.self_attn.q_proj' instead of 'model.layers.30.self_attn.q_proj.lora_a'
+            tied_parents = self._get_unique_parent_names(tied_params)
+
+            untied_parents = [
+                parent
+                for parent in self._get_unique_parent_names(
+                    expert.expert_weights.keys()
+                )
+                if parent not in tied_parents
+            ]
+
+            # Build a mapping from source to target parameters
+            # e.g. <name_of_parent_of_param> : [<list of all other params tied to it>]
+            # NOTE: list will be empty if the param is not tied to anything
+            tied_param_bins = defaultdict(list)
+
+            for tgt_name, src_name in param_map.items():
+                parent_src = ".".join(src_name.split(".")[:-1])
+                parent_tgt = ".".join(tgt_name.split(".")[:-1])
+                tied_param_bins[parent_src].append(parent_tgt)
+            for parent in untied_parents:
+                tied_param_bins[parent] = []
+
+            for parent_name, dependents in tied_param_bins.items():
+                logger.info(f"\tComputing SVD for parameter {parent_name}")
+
+                parent_names = [parent_name]
+                A_name, B_name = f"{parent_name}.lora_a", f"{parent_name}.lora_b"
+                As = [expert.expert_weights[A_name]]
+                Bs = [expert.expert_weights[B_name]]
+                base_W = []
+
+                for tied_module in dependents:
+                    logger.info(f"\t\t\tTying Arrow with {tied_module}")
+                    As += [expert.expert_weights[f"{tied_module}.lora_a"]]
+                    Bs += [expert.expert_weights[f"{tied_module}.lora_b"]]
+                    parent_names += [tied_module]
+
+                    if not self.config.ab_only:
+                        base_W += [
+                            base_model.model.state_dict()[f"{tied_module}.weight"]
+                        ]
+
+                if len(As) > 1:
+                    if self.config.tie_op == "concat":
+                        # Mimicking phi-2 behavior
+                        assert self.config.ab_only
+                        assert all(
+                            torch.allclose(A, As[0]) for A in As
+                        ), "A should be the same for all tied parameters"
+                        A = As[0]
+                        B = torch.cat(Bs, dim=1)
+                    elif self.config.tie_op == "sum":
+                        # A1B1 + A2B2 == [A1 A2] [B1; B2].
+                        # We do it this way to leverage the low-rank SVD
+                        A = torch.cat(As, dim=1)
+                        B = torch.cat(Bs, dim=0)
+                    else:
+                        raise NotImplementedError()
+                else:
+                    A, B = As[0], Bs[0]
+
+                # Reshape As and Bs (needed for Poly / MHR weights)
+                rank = expert.expert_config.rank
+                A = A.reshape(-1, rank).float()
+                B = B.reshape(rank, -1).float()
+
+                # W = (A @ B).T  # out_features, in_features
+
+                # if self.config.ab_only:
+                U_W, Sigma_W, V_W = self._low_rank_svd(A, B)
+                top_value = torch.abs(Sigma_W[0])
+                top_U, bottom_U = U_W[:, 0], U_W[:, -1]
+                top_V, bottom_V = V_W[0, :], V_W[-1, :]
+                # else:
+                #     base_W += [
+                #         base_model.model.state_dict()[f"{parent_name}.weight"]
+                #     ].float()
+                #     base_W = torch.stack(base_W).sum(0)
+                #     W += base_W
+                #     U, E, Vt = torch.linalg.svd(W)
+                #     top_vector = Vt[0]
+                #     bottom_vector = Vt[-1]
+                #     top_value = E[0]
+
+                # Check that top vector is indeed an eigenvector
+                # WTW = W.T @ W
+                # ratio = WTW @ top_vector / (top_vector * top_value)
+                # torch.allclose(ratio, torch.ones_like(ratio), atol=1e-3)
+
+                # # Check that top vector is indeed the top eigenvector
+                # assert (WTW @ top_vector).pow(2).sum() >= (WTW @ bottom_vector).pow(
+                #     2
+                # ).sum()
+
+                # Save eigenvector and eigvenvalue
+                for parent in parent_names:
+                    assert parent not in U_vectors[expert_name]
+                    U_vectors[expert_name][parent] = top_U.real.cpu().numpy()
+                    V_vectors[expert_name][parent] = torch.norm(top_V.real.cpu()).item()
+                    eigvals[expert_name][parent] = top_value.item()
+
+        to_upload = [x for x in library.keys() if x not in already_computed]
+        new_protos = self._maybe_scale(U_vectors, eigvals)
+
+        if persist and len(to_upload) > 0:
+            # add embeddings to the library
+            with library.batched_commit():
+                for expert_name in to_upload:
+                    logger.info(
+                        f"Uploading centroids to the library for expert {expert_name}"
+                    )
+                    for data_name, data in [
+                        ("u_vectors", U_vectors),
+                        ("eigvals", eigvals),
+                        ("protos", new_protos),
+                    ]:
+                        library.add_auxiliary_data(
+                            data_type=self.config.save_name + "_" + data_name,
+                            expert_name=expert_name,
+                            config=self.config.__dict__,
+                            data=data[expert_name],
+                            force=True,  # make sure we overwrite
+                        )
+
+        protos.update(new_protos)
+        return protos
+
+
+@dataclass
 class ExpertProjectorConfig:
     granularity: str = (
         "finegrained"  # whether to use the same coefficients for all parameters or per `nn.Parameter` instance
